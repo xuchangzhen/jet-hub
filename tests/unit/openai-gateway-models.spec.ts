@@ -17,6 +17,20 @@ function makeSource() {
 }
 
 describe('OpenAI gateway model catalog', () => {
+  it('保留渠道登记名和精确路由，明确标识自动聚合', async () => {
+    const source = {
+      listProviders: () => [{ id: 'trae', name: 'TRAE' }, { id: 'other', name: '其他平台' }, { id: 'aggregate', name: '聚合' }],
+      listModels: async () => [{ id: 'vendor/glm', name: 'GLM' }],
+    }
+    const groups = await collectGatewayModels(source)
+    const models = toOpenAiModels(applyGatewayContextWindows(groups, new Map([['trae/vendor/glm', 8192]])))
+    expect(models.map(m => m.id)).toEqual(['trae/vendor/glm', 'other/vendor/glm', 'aggregate/vendor/glm'])
+    expect(models[0].name).toBe('GLM · TRAE')
+    expect(models[0].jet_hub).toEqual({ provider_id: 'trae', provider_name: 'TRAE', model_name: 'GLM', adapter_model_id: 'vendor/glm', route: 'trae/vendor/glm', selection: 'direct' })
+    expect(models[1].jet_hub.provider_name).toBe('其他平台')
+    expect(models[2].jet_hub.selection).toBe('automatic')
+  })
+
   it('namespaces models by provider without merging duplicates', () => {
     const models = toOpenAiModels([
       { provider: 'qoder', models: [{ id: 'qfmodel', name: 'Qwen Flash', contextWindow: 128000 }] },

@@ -13,6 +13,7 @@ export interface GatewayModelInfo {
 
 export interface GatewayProviderModels {
   provider: string
+  providerName?: string
   models: readonly GatewayModelInfo[]
 }
 
@@ -22,6 +23,15 @@ export interface OpenAiModel {
   created: number
   owned_by: string
   name: string
+  /** 适配器登记的路由信息；adapter_model_id 不一定等于实际请求中的上游模型 ID。 */
+  jet_hub: {
+    provider_id: string
+    provider_name: string
+    model_name: string
+    adapter_model_id: string
+    route: string
+    selection: 'direct' | 'automatic'
+  }
   description?: string
   context_window?: number
   max_tokens?: number
@@ -41,7 +51,7 @@ export function toOpenAiModelId(provider: string, model: string): string {
 
 /** 采集目录所需的最小 runtime 形态（便于单测替身）。 */
 export interface GatewayModelSource {
-  listProviders(): readonly { id: string }[]
+  listProviders(): readonly { id: string; name?: string }[]
   listModels(provider: string): Promise<readonly GatewayModelInfo[]>
   /**
    * 可选：解析某个模型的**精确**元信息（档位在这里，`listModels` 不带）。
@@ -77,25 +87,25 @@ export async function collectGatewayModels(
    * ⚠️ 传了它就用它，**不再**调 `llm.listProviders()` —— 两处各算一份会让
    * 「设置页显示的渠道」与「实际采集的渠道」漂移。
    */
-  providersOverride?: readonly { id: string }[],
+  providersOverride?: readonly { id: string; name?: string }[],
 ): Promise<GatewayProviderModels[]> {
-  let providers: readonly { id: string }[] = []
+  let providers: readonly { id: string; name?: string }[] = []
   try {
     const raw = providersOverride ?? llm?.listProviders?.()
-    if (Array.isArray(raw)) providers = raw.filter((entry): entry is { id: string } => typeof entry?.id === 'string')
+    if (Array.isArray(raw)) providers = raw.filter((entry): entry is { id: string; name?: string } => typeof entry?.id === 'string')
   } catch (error) {
     onError?.('listProviders', error)
   }
   if (providers.length === 0) return []
 
-  const groups = await Promise.all(providers.map(async ({ id: provider }) => {
+  const groups = await Promise.all(providers.map(async ({ id: provider, name }) => {
     try {
       const models = await llm.listModels(provider)
       if (!Array.isArray(models)) {
         onError?.(provider, new Error('listModels 未返回数组'))
         return undefined
       }
-      return { provider, models: models as readonly GatewayModelInfo[] }
+      return { provider, ...(typeof name === 'string' && name.trim() ? { providerName: name } : {}), models: models as readonly GatewayModelInfo[] }
     } catch (error) {
       onError?.(provider, error)
       return undefined
@@ -236,8 +246,9 @@ export function applyGatewayContextWindows(
   contextWindows: ReadonlyMap<string, number>,
 ): GatewayProviderModels[] {
   if (contextWindows.size === 0) return [...groups]
-  return groups.map(({ provider, models }) => ({
+  return groups.map(({ provider, providerName, models }) => ({
     provider,
+    ...(providerName === undefined ? {} : { providerName }),
     models: models.map((model) => {
       const window = contextWindows.get(toOpenAiModelId(provider, model.id))
       return window === undefined
@@ -319,7 +330,7 @@ interface CatalogCacheSlot {
    *
    * 与 `onError` 同命：只在**真正采集**的那一次生效。
    */
-  providers?: readonly { id: string }[]
+  providers?: readonly { id: string; name?: string }[]
 }
 
 /**
@@ -402,7 +413,7 @@ export async function collectGatewayCatalogSnapshot(
   llm: GatewayModelSource,
   options?: {
     readonly force?: boolean
-    readonly providers?: readonly { id: string }[]
+    readonly providers?: readonly { id: string; name?: string }[]
     readonly onError?: (provider: string, error: unknown) => void
   },
 ): Promise<GatewayCatalog> {
@@ -427,14 +438,23 @@ export function toOpenAiModels(
   groups: readonly GatewayProviderModels[],
   effortViews?: ReadonlyMap<string, GatewayEffortView>,
 ): OpenAiModel[] {
-  return groups.flatMap(({ provider, models }) => models.map((model) => {
+  return groups.flatMap(({ provider, providerName, models }) => models.map((model) => {
     const reasoning = effortViews?.get(toOpenAiModelId(provider, model.id))
+    const route = toOpenAiModelId(provider, model.id)
     return {
-      id: toOpenAiModelId(provider, model.id),
+      id: route,
       object: 'model' as const,
       created: 0,
       owned_by: provider,
-      name: model.name,
+      name: `${model.name} · ${providerName ?? provider}`,
+      jet_hub: {
+        provider_id: provider,
+        provider_name: providerName ?? provider,
+        model_name: model.name,
+        adapter_model_id: model.id,
+        route,
+        selection: provider === 'aggregate' || provider === 'jet-hub-auto' ? 'automatic' as const : 'direct' as const,
+      },
       ...model.description === undefined ? {} : { description: model.description },
       ...model.contextWindow === undefined ? {} : { context_window: model.contextWindow },
       ...model.maxTokens === undefined ? {} : { max_tokens: model.maxTokens },

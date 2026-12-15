@@ -62,6 +62,35 @@ const llm = {
 
 describe('OpenAI gateway HTTP server', () => {
 
+  it('同名模型在流式及非流式请求中保留各自的渠道和模型路由', async () => {
+    const port = await freePort()
+    const routed: Array<{ provider: string; model: string }> = []
+    const source = {
+      listProviders: () => [{ id: 'a', name: '平台 A' }, { id: 'b', name: '平台 B' }],
+      listModels: async (provider: string) => [{ provider, id: 'vendor/same', name: '同名模型' }],
+      resolveModelInfo: async (provider: string, model: string) => ({ provider, id: model, name: '同名模型' }),
+      stream: (options: { provider: string; model: string; signal?: AbortSignal }) => {
+        routed.push({ provider: options.provider, model: options.model })
+        return responseStream(options.signal)
+      },
+    }
+    const gateway = createOpenAiGateway({ llm: source, env: ENV(port) })
+    await gateway.start()
+    try {
+      const directory = JSON.parse((await call(port, '/v1/models', { key: 'test-key' })).body).data
+      expect(directory.map((item: { id: string }) => item.id)).toEqual(['a/vendor/same', 'b/vendor/same'])
+      for (const [model, stream] of [['a/vendor/same', false], ['b/vendor/same', true]] as const) {
+        const response = await call(port, '/v1/chat/completions', {
+          method: 'POST', key: 'test-key', body: { model, stream, messages: [{ role: 'user', content: 'hello' }] },
+        })
+        expect(response.status).toBe(200)
+      }
+      expect(routed).toEqual([{ provider: 'a', model: 'vendor/same' }, { provider: 'b', model: 'vendor/same' }])
+    } finally {
+      await gateway.close()
+    }
+  })
+
   it('serves models and chat completions with bearer authentication', async () => {
     const port = await freePort()
     const gateway = createOpenAiGateway({ llm, home: undefined, env: ENV(port) })
